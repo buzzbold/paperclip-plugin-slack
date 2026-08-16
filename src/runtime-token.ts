@@ -12,9 +12,15 @@ export async function resolveStartupSlackToken(
   ctx: PluginContext,
   tokenRef: string,
   setHealth: (health: SlackRuntimeHealth) => void,
+  companyId?: string,
 ): Promise<string | undefined> {
   try {
-    const token = await ctx.secrets.resolve(tokenRef);
+    // Hosts since v2026.512 deny secrets.resolve outside a company-scoped
+    // invocation, so pass the scope when the caller has one. Callers without
+    // one (none remain in this plugin) keep the old unscoped behaviour.
+    const token = companyId
+      ? await ctx.secrets.resolve(tokenRef, { companyId, configPath: "slackTokenRef" })
+      : await ctx.secrets.resolve(tokenRef);
     setHealth({ status: "ok" });
     return token;
   } catch (err) {

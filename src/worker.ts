@@ -11,7 +11,6 @@ import { WEBHOOK_KEYS, STATE_KEYS, PLUGIN_ID } from "./constants.js";
 import { postMessage, respondToAction, respondEphemeral } from "./slack-api.js";
 import type { SlackMessage } from "./slack-api.js";
 import type { SlackConfig, EscalationRecord, CommandDefinition, SessionEntry } from "./types.js";
-import { SlackAdapter } from "./adapter.js";
 import {
   spawnAgent,
   closeAgent,
@@ -56,7 +55,14 @@ import { resolveStartupSlackToken, type SlackRuntimeHealth } from "./runtime-tok
 let pluginCtx: PluginContext;
 let pluginToken: string;
 let pluginConfig: SlackConfig;
-let slackAdapter: SlackAdapter;
+
+/** Everything a handler needs, resolved for one company. */
+interface CompanyRuntime {
+  companyId: string;
+  config: SlackConfig;
+  token: string | null;
+  signingSecret: string | null;
+}
 let runtimeHealth: SlackRuntimeHealth = { status: "ok" };
 
 // --- Slack signature verification ---
@@ -386,43 +392,76 @@ async function handleApproveCommand(ctx: PluginContext, responseUrl: string, app
 
 const plugin = definePlugin({
   async setup(ctx) {
-    const rawConfig = await ctx.config.get();
-    const config = rawConfig as unknown as SlackConfig;
-    // Always reads the current persisted config so flag changes (e.g.
-    // toggling notifyOnAgentConnected) take effect without restarting the
-    // plugin worker.
-    const getConfig = async (): Promise<SlackConfig> =>
-      (await ctx.config.get()) as unknown as SlackConfig;
-
     pluginCtx = ctx;
-    pluginConfig = config;
 
-    if (config.paperclipBaseUrl) {
-      setBaseUrl(config.paperclipBaseUrl);
-    }
+    // Company-scoped runtime, resolved lazily.
+    //
+    // Paperclip hosts since v2026.512 deny `config.get()` and `secrets.resolve()`
+    // made outside a company-scoped invocation (plugin-sdk
+    // resolveRequiredCompanyId: "company context is required"). setup() runs
+    // with no company scope, so the previous eager `ctx.config.get()` here
+    // failed on those hosts and, because every handler registration sat below
+    // the token gate, the plugin activated inert. This follows the SDK's own
+    // documented pattern (see define-plugin.js): setup only registers, and each
+    // handler resolves config and secrets with the companyId its event carries.
+    //
+    // Webhooks and jobs are dispatched WITHOUT a company scope on those hosts
+    // (handleWebhook / runJob params carry no companyId), so config and
+    // secrets are not resolvable inside them at all. Those paths read the
+    // module-level mirrors below, which are populated by the same company's
+    // events; on hosts that never scope webhooks they stay unset and the
+    // inbound paths degrade to a clear log line rather than a stale or
+    // cross-company value. That constraint is the platform's, not this
+    // plugin's; when hosts scope webhooks the same path lights up unchanged.
+    const runtimes = new Map<string, Promise<CompanyRuntime | null>>();
 
-    if (!config.slackTokenRef) {
-      ctx.logger.warn("No slackTokenRef configured, notifications disabled");
-      return;
-    }
-
-    const token = await resolveStartupSlackToken(ctx, config.slackTokenRef, (health) => {
-      runtimeHealth = health;
-    });
-    if (!token) {
-      ctx.logger.warn("Slack plugin runtime disabled because Slack token could not be resolved");
-      return;
-    }
-    pluginToken = token;
-
-    // Resolve Slack signing secret for webhook signature verification
-    if (config.slackSigningSecretRef) {
-      try {
-        slackSigningSecret = await ctx.secrets.resolve(config.slackSigningSecretRef);
-      } catch {
-        ctx.logger.warn("Slack signing secret not configured — webhook signature verification disabled");
+    const resolveRuntime = async (companyId: string): Promise<CompanyRuntime | null> => {
+      const config = (await ctx.config.get(companyId)) as unknown as SlackConfig;
+      if (config.paperclipBaseUrl) setBaseUrl(config.paperclipBaseUrl);
+      if (!config.slackTokenRef) {
+        ctx.logger.warn("No slackTokenRef configured, notifications disabled", { companyId });
+        return { companyId, config, token: null, signingSecret: null };
       }
-    }
+      const token = await resolveStartupSlackToken(ctx, config.slackTokenRef, (health) => {
+        runtimeHealth = health;
+      }, companyId);
+      if (!token) {
+        ctx.logger.warn("Slack runtime disabled because the Slack token could not be resolved", { companyId });
+        return { companyId, config, token: null, signingSecret: null };
+      }
+      let signingSecret: string | null = null;
+      if (config.slackSigningSecretRef) {
+        try {
+          signingSecret = await ctx.secrets.resolve(config.slackSigningSecretRef, { companyId, configPath: "slackSigningSecretRef" });
+        } catch {
+          ctx.logger.warn("Slack signing secret could not be resolved; webhook signature verification will fail closed", { companyId });
+        }
+      }
+      pluginConfig = config;
+      if (token) pluginToken = token;
+      slackSigningSecret = signingSecret;
+      return { companyId, config, token, signingSecret };
+    };
+
+    // Config is re-read on every call so flag changes (e.g. toggling
+    // notifyOnAgentConnected) take effect without a worker restart; only the
+    // token/secret resolution is memoised per company.
+    const getConfig = async (companyId: string): Promise<SlackConfig> =>
+      (await ctx.config.get(companyId)) as unknown as SlackConfig;
+
+    const getRuntime = async (companyId: string): Promise<CompanyRuntime | null> => {
+      if (!companyId) return null;
+      let pending = runtimes.get(companyId);
+      if (!pending) {
+        pending = resolveRuntime(companyId).catch((err) => {
+          runtimes.delete(companyId);
+          ctx.logger.warn("Slack runtime resolution failed", { companyId, error: String(err) });
+          return null;
+        });
+        runtimes.set(companyId, pending);
+      }
+      return pending;
+    };
 
     // =========================================================================
     // PHASE 1: Escalation - using 3-arg ctx.tools.register with ToolRunContext
@@ -457,6 +496,10 @@ const plugin = definePlugin({
         },
       },
       async (params: unknown, runCtx) => {
+        const rt = await getRuntime(runCtx.companyId);
+        if (!rt || !rt.token) return { content: JSON.stringify({ error: "Slack runtime unavailable for this company" }) };
+        const config = rt.config;
+        const token = rt.token;
         const p = params as Record<string, unknown>;
         const companyId = runCtx.companyId;
         const escalationId = genId("esc");
@@ -533,6 +576,10 @@ const plugin = definePlugin({
         },
       },
       async (params: unknown, runCtx) => {
+        const rt = await getRuntime(runCtx.companyId);
+        if (!rt || !rt.token) return { content: JSON.stringify({ error: "Slack runtime unavailable for this company" }) };
+        const config = rt.config;
+        const token = rt.token;
         const p = params as Record<string, unknown>;
         const companyId = runCtx.companyId;
         const fromAgent = String(p.fromAgent ?? "");
@@ -589,6 +636,10 @@ const plugin = definePlugin({
         },
       },
       async (params: unknown, runCtx) => {
+        const rt = await getRuntime(runCtx.companyId);
+        if (!rt || !rt.token) return { content: JSON.stringify({ error: "Slack runtime unavailable for this company" }) };
+        const config = rt.config;
+        const token = rt.token;
         const p = params as Record<string, unknown>;
         const companyId = runCtx.companyId;
         const result = await startDiscussion(ctx, token, companyId, {
@@ -624,6 +675,10 @@ const plugin = definePlugin({
         },
       },
       async (params: unknown, runCtx) => {
+        const rt = await getRuntime(runCtx.companyId);
+        if (!rt || !rt.token) return { content: JSON.stringify({ error: "Slack runtime unavailable for this company" }) };
+        const config = rt.config;
+        const token = rt.token;
         const p = params as Record<string, unknown>;
         const result = await processMediaFile(
           ctx,
@@ -787,10 +842,12 @@ const plugin = definePlugin({
       overrideChannelId?: string,
       opts?: { threadTs?: string },
     ) => {
-      const fallback = overrideChannelId || config.defaultChannelId;
+      const rt = await getRuntime(event.companyId);
+      if (!rt || !rt.token) return;
+      const fallback = overrideChannelId || rt.config.defaultChannelId;
       const channelId = await resolveChannel(ctx, event.companyId, fallback);
       if (!channelId) return;
-      const result = await postMessage(ctx, token, channelId, formatter(event), opts);
+      const result = await postMessage(ctx, rt.token, channelId, formatter(event), opts);
       if (result.ok) {
         await ctx.activity.log({
           companyId: event.companyId,
@@ -812,7 +869,7 @@ const plugin = definePlugin({
     // Handlers are always registered so that config changes (e.g. toggling
     // notifyOnAgentConnected) take effect without a plugin restart.
     ctx.events.on("issue.created", async (event: PluginEvent) => {
-      const live = await getConfig();
+      const live = await getConfig(event.companyId);
       if (!live.notifyOnIssueCreated) return;
       const result = await notify(event, formatIssueCreated);
       if (result?.ok && result.ts) {
@@ -824,7 +881,7 @@ const plugin = definePlugin({
     });
 
     ctx.events.on("issue.updated", async (event: PluginEvent) => {
-      const live = await getConfig();
+      const live = await getConfig(event.companyId);
       if (!live.notifyOnIssueDone) return;
       const payload = event.payload as Record<string, unknown>;
       if (payload.status !== "done") return;
@@ -837,19 +894,19 @@ const plugin = definePlugin({
     });
 
     ctx.events.on("approval.created", async (event: PluginEvent) => {
-      const live = await getConfig();
+      const live = await getConfig(event.companyId);
       if (!live.notifyOnApprovalCreated) return;
       await notify(event, formatApprovalCreated, live.approvalsChannelId);
     });
 
     ctx.events.on("agent.run.failed", async (event: PluginEvent) => {
-      const live = await getConfig();
+      const live = await getConfig(event.companyId);
       if (!live.notifyOnAgentError) return;
       await notify(event, formatAgentError, live.errorsChannelId);
     });
 
     ctx.events.on("agent.status_changed", async (event: PluginEvent) => {
-      const live = await getConfig();
+      const live = await getConfig(event.companyId);
       if (!live.notifyOnAgentConnected) return;
       const payload = event.payload as Record<string, unknown>;
       if (payload.status === "active" || payload.status === "online") {
@@ -858,7 +915,7 @@ const plugin = definePlugin({
     });
 
     ctx.events.on("agent.run.finished", async (event: PluginEvent) => {
-      const live = await getConfig();
+      const live = await getConfig(event.companyId);
       if (!live.notifyOnAgentConnected) return;
       const payload = event.payload as Record<string, unknown>;
       // Dedup on agent id, not run id — event.entityId is the run UUID for
@@ -888,7 +945,7 @@ const plugin = definePlugin({
     });
 
     ctx.events.on("cost_event.created", async (event: PluginEvent) => {
-      const live = await getConfig();
+      const live = await getConfig(event.companyId);
       if (!live.notifyOnBudgetThreshold) return;
       const payload = event.payload as Record<string, unknown>;
       const pct = Number(payload.percentUsed ?? 0);
@@ -922,7 +979,8 @@ const plugin = definePlugin({
         scopeId: companyId,
         stateKey: STATE_KEYS.slackChannel,
       });
-      return { channelId: saved ?? config.defaultChannelId };
+      const live = await getConfig(companyId);
+      return { channelId: saved ?? live.defaultChannelId };
     });
 
     ctx.actions.register("set-channel", async (params) => {
@@ -941,10 +999,16 @@ const plugin = definePlugin({
     // =========================================================================
 
     // Daily digest
-    if (config.enableDailyDigest) {
+    {
+      // Registered unconditionally; the per-company enableDailyDigest flag is
+      // read at run time below, so toggling it needs no worker restart.
       ctx.jobs.register("daily-digest", async () => {
         const companies = await ctx.companies.list({ limit: 100, offset: 0 });
         for (const company of companies) {
+          const rt = await getRuntime(company.id);
+          if (!rt || !rt.token || !rt.config.enableDailyDigest) continue;
+          const config = rt.config;
+          const token = rt.token;
           const channelId = await resolveChannel(ctx, company.id, config.defaultChannelId);
           if (!channelId) continue;
 
@@ -1050,10 +1114,14 @@ const plugin = definePlugin({
     // Escalation timeout job
     ctx.jobs.register("check-escalation-timeouts", async () => {
       const companies = await ctx.companies.list({ limit: 100, offset: 0 });
-      const timeoutMs = config.escalationTimeoutMs ?? 900000;
       const now = Date.now();
 
       for (const company of companies) {
+        const rt = await getRuntime(company.id);
+        if (!rt || !rt.token) continue;
+        const config = rt.config;
+        const token = rt.token;
+        const timeoutMs = config.escalationTimeoutMs ?? 900000;
         const openEscalationsRaw = await ctx.state.get({
           scopeKind: "company",
           scopeId: company.id,
@@ -1117,6 +1185,9 @@ const plugin = definePlugin({
     ctx.jobs.register("check-watches", async () => {
       const companies = await ctx.companies.list({ limit: 100, offset: 0 });
       for (const company of companies) {
+        const rt = await getRuntime(company.id);
+        if (!rt || !rt.token) continue;
+        const token = rt.token;
         // Get recent events from state (populated by event listeners below)
         const recentEventsRaw = await ctx.state.get({
           scopeKind: "company",
@@ -1144,6 +1215,9 @@ const plugin = definePlugin({
 
     // Native agent streaming output
     ctx.events.on("plugin.slack.agent-stream-chunk", async (event: PluginEvent) => {
+      const rt = await getRuntime(event.companyId);
+      if (!rt || !rt.token) return;
+      const token = rt.token;
       const p = event.payload as Record<string, unknown>;
       await handleAgentOutput(ctx, token, event.companyId, {
         channel: String(p.channel ?? ""),
@@ -1157,6 +1231,9 @@ const plugin = definePlugin({
 
     // ACP output events (from cross-plugin)
     ctx.events.on(`plugin.paperclip-plugin-acp.output`, async (event: PluginEvent) => {
+      const rt = await getRuntime(event.companyId);
+      if (!rt || !rt.token) return;
+      const token = rt.token;
       const p = event.payload as Record<string, unknown>;
       await handleAgentOutput(ctx, token, event.companyId, {
         channel: String(p.channel ?? ""),
@@ -1218,6 +1295,9 @@ const plugin = definePlugin({
 
     // Thread message routing (multi-agent + custom commands + media)
     ctx.events.on("plugin.slack.thread_message", async (event: PluginEvent) => {
+      const rt = await getRuntime(event.companyId);
+      if (!rt || !rt.token) return;
+      const token = rt.token;
       const p = event.payload as Record<string, unknown>;
       const channel = String(p.channel ?? "");
       const threadTs = String(p.threadTs ?? "");
@@ -1279,8 +1359,6 @@ const plugin = definePlugin({
         );
       });
     }
-
-    slackAdapter = new SlackAdapter(ctx, token);
 
     ctx.logger.info("Slack Chat OS plugin started");
   },
