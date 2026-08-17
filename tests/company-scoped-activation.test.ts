@@ -102,3 +102,41 @@ describe("activation on hosts that require company scope for config.get", () => 
     expect(posts.filter((p) => p.url.includes("chat.postMessage"))).toHaveLength(1);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Exactly-once delivery when the same event name is subscribed more than once.
+//
+// On real hosts, each ctx.events.on() opens its own host-side subscription and
+// the host forwards an event once PER subscription; the worker runtime then
+// dispatches every forwarded copy to every matching local handler. Two
+// subscriptions to one name therefore run each handler twice. The SDK test
+// harness dispatches each emit exactly once, so it cannot reproduce that; this
+// test wraps the harness to forward N times for N subscriptions, the way the
+// host does, and asserts the notification still posts once.
+// ---------------------------------------------------------------------------
+describe("exactly-once notification with duplicate subscriptions (host N-per-subscription delivery)", () => {
+  it("posts one Slack message per issue.created even though the worker subscribes to it twice", async () => {
+    const { harness, posts } = makeScopedHarness(BASE_CONFIG);
+
+    // Model the host: count subscriptions per name, and on emit deliver the
+    // event once per subscription to ALL handlers of that name.
+    const registrations: Array<{ name: string; fn: (e: unknown) => unknown }> = [];
+    (harness.ctx.events as { on: (name: string, fn: (e: unknown) => unknown) => void }).on =
+      (name, fn) => { registrations.push({ name, fn }); };
+    const deliverLikeHost = async (event: { eventType: string; companyId: string; entityId?: string; payload: unknown }) => {
+      const subs = registrations.filter((r) => r.name === event.eventType);
+      for (let i = 0; i < subs.length; i++) {
+        for (const r of subs) await r.fn(event);
+      }
+    };
+
+    await plugin.definition.setup(harness.ctx);
+    const subCount = registrations.filter((r) => r.name === "issue.created").length;
+
+    await deliverLikeHost({ eventType: "issue.created", companyId: COMPANY, entityId: "i-dup", payload: { title: "dup" } });
+
+    const slackPosts = posts.filter((p) => p.url.includes("chat.postMessage"));
+    expect(subCount, "sanity: with the multiplexer the worker holds exactly one host subscription for issue.created").toBe(1);
+    expect(slackPosts).toHaveLength(1);
+  });
+});

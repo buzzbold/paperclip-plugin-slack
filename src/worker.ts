@@ -391,7 +391,46 @@ async function handleApproveCommand(ctx: PluginContext, responseUrl: string, app
 // --- Plugin definition ---
 
 const plugin = definePlugin({
-  async setup(ctx) {
+  async setup(rawCtx) {
+    // Subscribe to the host ONCE per event name and fan out locally.
+    //
+    // ctx.events.on() both registers a local handler and opens a host-side
+    // subscription. The host forwards an event once PER subscription, and the
+    // worker runtime then dispatches each forwarded copy to EVERY local handler
+    // whose name matches. So two on("issue.created") calls in one worker (this
+    // plugin has one for notifications and one in the watch buffer below)
+    // produce two deliveries of every issue.created, and the notification is
+    // posted to Slack twice. Measured on paperclip 2026.722.0: two identical
+    // Slack cards and two "Forwarded issue.created" activity rows per issue.
+    // Multiplexing here keeps every existing on() call site unchanged and makes
+    // delivery exactly-once per name.
+    const fanout = new Map<string, Array<(event: PluginEvent) => Promise<void> | void>>();
+    const ctx: PluginContext = {
+      ...rawCtx,
+      events: {
+        ...rawCtx.events,
+        on(name: string, filterOrFn: unknown, maybeFn?: unknown) {
+          // Filtered subscriptions are rare and semantically distinct; pass
+          // them straight through untouched.
+          if (typeof filterOrFn !== "function") {
+            return (rawCtx.events.on as (...args: unknown[]) => unknown)(name, filterOrFn, maybeFn);
+          }
+          const fn = filterOrFn as (event: PluginEvent) => Promise<void> | void;
+          const existing = fanout.get(name);
+          if (existing) {
+            existing.push(fn);
+            return;
+          }
+          fanout.set(name, [fn]);
+          return rawCtx.events.on(name as never, (async (event: PluginEvent) => {
+            for (const handler of fanout.get(name) ?? []) {
+              await handler(event);
+            }
+          }) as never);
+        },
+      } as PluginContext["events"],
+    } as PluginContext;
+
     pluginCtx = ctx;
 
     // Company-scoped runtime, resolved lazily.
