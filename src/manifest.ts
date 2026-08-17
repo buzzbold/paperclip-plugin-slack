@@ -45,19 +45,48 @@ const manifest: PaperclipPluginManifestV1 = {
   instanceConfigSchema: {
     type: "object",
     properties: {
+      // Secret references accept two shapes so the manifest validates on every
+      // host: the legacy plain secret UUID string, and the structured binding
+      // {type: "secret_ref", secretId, version} that current hosts' Settings UI
+      // emits from the secret picker and that ctx.secrets.resolve() requires
+      // (plugin-sdk: resolve(secretRef: string | EnvSecretRefBinding)). With
+      // `type: "string"` alone, current hosts reject the picker's own output
+      // with "must be string" and the config can never be saved.
       slackTokenRef: {
-        type: "string",
-        format: "secret-ref",
         title: "Slack Bot Token (secret reference)",
-        description: "Secret UUID for your Slack Bot OAuth token. Create the secret in Settings → Secrets, then paste its UUID here.",
+        description: "Secret for your Slack Bot OAuth token. Pick it from Settings → Secrets, or paste its UUID.",
+        format: "secret-ref",
         default: DEFAULT_CONFIG.slackTokenRef,
+        oneOf: [
+          { type: "string" },
+          {
+            type: "object",
+            required: ["type", "secretId"],
+            properties: {
+              type: { type: "string", enum: ["secret_ref"] },
+              secretId: { type: "string" },
+              version: { type: ["string", "number"] },
+            },
+          },
+        ],
       },
       slackSigningSecretRef: {
-        type: "string",
-        format: "secret-ref",
         title: "Slack Signing Secret (secret reference)",
-        description: "Secret UUID for your Slack app's Signing Secret. Required to verify that incoming webhooks are genuinely from Slack.",
+        description: "Secret for your Slack app's Signing Secret. Required to verify that incoming webhooks are genuinely from Slack. Pick it from Settings → Secrets, or paste its UUID.",
+        format: "secret-ref",
         default: DEFAULT_CONFIG.slackSigningSecretRef,
+        oneOf: [
+          { type: "string" },
+          {
+            type: "object",
+            required: ["type", "secretId"],
+            properties: {
+              type: { type: "string", enum: ["secret_ref"] },
+              secretId: { type: "string" },
+              version: { type: ["string", "number"] },
+            },
+          },
+        ],
       },
       defaultChannelId: {
         type: "string",
