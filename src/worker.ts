@@ -1062,6 +1062,16 @@ const plugin = definePlugin({
     const runCompanyScopedJob = (jobKey: string, body: () => Promise<void>) => async () => {
       if (jobsDeniedCompanyScope) return;
       try {
+        // Probe first, deliberately outside the memoised runtime: getRuntime
+        // swallows resolution failures into a warn-and-null (so a job would
+        // just `continue` past every company while the host logs an error per
+        // company per tick), and a runtime primed by an earlier event would
+        // let the probe-less body run until its first state read. One cheap
+        // company-scoped read answers "does this host scope jobs" directly.
+        const [probeCompany] = await ctx.companies.list({ limit: 1, offset: 0 });
+        if (probeCompany) {
+          await ctx.state.get({ scopeKind: "company", scopeId: probeCompany.id, stateKey: "job-scope-probe" });
+        }
         await body();
       } catch (err) {
         if (!isCompanyScopeDenied(err)) throw err;
