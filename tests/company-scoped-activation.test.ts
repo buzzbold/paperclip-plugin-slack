@@ -140,3 +140,82 @@ describe("exactly-once notification with duplicate subscriptions (host N-per-sub
     expect(slackPosts).toHaveLength(1);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Scheduled jobs on hosts that dispatch runJob with no company scope.
+//
+// The host's plugin-job-scheduler sends runJob {jobKey, runId, trigger,
+// scheduledAt} and nothing else, and the SDK gate denies company-scoped
+// state/config reads made outside a company-scoped invocation. On Paperclip
+// 2026.722.0 this produced one "job execution failed" per tick, forever, for
+// check-escalation-timeouts and check-watches. The worker now: (a) degrades
+// health ONCE and returns quietly on later ticks, and (b) runs watches inline
+// under event scope instead of via a job at all.
+// ---------------------------------------------------------------------------
+describe("scheduled jobs on hosts that give runJob no company scope", () => {
+  function denyCompanyStateInsideJobs(harness: ReturnType<typeof makeScopedHarness>["harness"]) {
+    // Model the host: inside a job there is no invocation scope, so any
+    // company-scoped state call is denied. Outside jobs the harness is normal.
+    let inJob = false;
+    let deniedCalls = 0;
+    const realGet = harness.ctx.state.get.bind(harness.ctx.state);
+    (harness.ctx.state as { get: (q: { scopeKind: string; scopeId: string; stateKey: string }) => Promise<unknown> }).get =
+      async (q) => {
+        if (inJob && q.scopeKind === "company") {
+          deniedCalls += 1;
+          throw new Error(HOST_ERROR.replace("config.get", "state.get"));
+        }
+        return realGet(q as never);
+      };
+    const realRunJob = harness.runJob.bind(harness);
+    harness.runJob = async (jobKey: string, partial?: Parameters<typeof realRunJob>[1]) => {
+      inJob = true;
+      try { return await realRunJob(jobKey, partial); } finally { inJob = false; }
+    };
+    return { deniedCount: () => deniedCalls };
+  }
+
+  it("check-escalation-timeouts degrades health once and stops calling the host on later ticks", async () => {
+    const { harness } = makeScopedHarness(BASE_CONFIG);
+    const denied = denyCompanyStateInsideJobs(harness);
+    await plugin.definition.setup(harness.ctx);
+    // Prime the per-company runtime under an event scope, as a real host would
+    // have done long before the first tick.
+    await harness.emit("issue.created", { title: "prime" }, { companyId: COMPANY, entityId: "p1" });
+
+    await expect(harness.runJob("check-escalation-timeouts")).resolves.toBeUndefined();
+    const health = await plugin.definition.onHealth!();
+    expect(health.status).toBe("degraded");
+    expect(health.message).toMatch(/no company scope/);
+    const afterFirst = denied.deniedCount();
+    expect(afterFirst).toBeGreaterThan(0);
+
+    await harness.runJob("check-escalation-timeouts");
+    await harness.runJob("daily-digest");
+    expect(denied.deniedCount(), "later ticks must not touch the host again").toBe(afterFirst);
+  });
+
+  it("registers no check-watches job; watches fire inline from the event that matches", async () => {
+    expect(manifest.jobs?.some((j) => j.jobKey === "check-watches")).toBe(false);
+
+    const { harness, posts } = makeScopedHarness(BASE_CONFIG);
+    harness.seed({
+      agents: [{ id: "agent-1", companyId: COMPANY, name: "Watcher", status: "idle" } as never],
+    });
+    await harness.ctx.state.set(
+      { scopeKind: "instance", scopeId: "global", stateKey: "global-watches-list" },
+      [{
+        id: "w1", channelId: "C_WATCH", threadTs: "1700000000.000001", companyId: COMPANY,
+        eventPattern: "issue.*", agentId: "agent-1", prompt: "Look at {{title}}",
+        createdAt: new Date(0).toISOString(), createdBy: "U1", triggerCount: 0,
+      }],
+    );
+    await plugin.definition.setup(harness.ctx);
+    await harness.emit("issue.created", { title: "watched" }, { companyId: COMPANY, entityId: "w-issue" });
+
+    const watchPosts = posts.filter(
+      (p) => p.url.includes("chat.postMessage") && (p.body as { channel: string }).channel === "C_WATCH",
+    );
+    expect(watchPosts, "the watch should post to its own channel from the event handler, no job involved").toHaveLength(1);
+  });
+});

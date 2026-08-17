@@ -1037,11 +1037,48 @@ const plugin = definePlugin({
     // Jobs
     // =========================================================================
 
+    // Scheduled jobs and company scope.
+    //
+    // The host dispatches `runJob` with no company scope (server
+    // plugin-job-scheduler: params carry jobKey/runId/trigger only), and the
+    // SDK gate (host-client-factory requireInvocationCompanyScope) denies any
+    // company-scoped `state.get`/`state.set`/`config.get` made without one:
+    // "company context is required". `companies.list` is the one call a job
+    // may make. So a job that walks companies and reads their state cannot
+    // run on such a host at all; observed on Paperclip 2026.722.0 as one
+    // "job execution failed" per tick, forever (77 escalation-timeout and 39
+    // watch failures in the first hours of one install).
+    //
+    // A job that errors every minute is not loud, it is noise that buries the
+    // errors humans are watching for. So: the first denial marks this host as
+    // job-scoped, degrades plugin health ONCE with the reason and the fix, and
+    // every later tick of these jobs returns immediately. The scheduler still
+    // sees a succeeded run; the health surface says why nothing happened.
+    // Watches were moved off this path entirely (see the watchable-events
+    // handler below), because events DO carry company scope.
+    let jobsDeniedCompanyScope = false;
+    const isCompanyScopeDenied = (err: unknown): boolean =>
+      err instanceof Error && /company context is required/i.test(err.message);
+    const runCompanyScopedJob = (jobKey: string, body: () => Promise<void>) => async () => {
+      if (jobsDeniedCompanyScope) return;
+      try {
+        await body();
+      } catch (err) {
+        if (!isCompanyScopeDenied(err)) throw err;
+        jobsDeniedCompanyScope = true;
+        const message =
+          `Scheduled jobs are disabled on this host: runJob carries no company scope, so per-company state and config cannot be read inside "${jobKey}" (or the other timer jobs). ` +
+          "Escalation timeouts and the daily digest will not fire until the host dispatches jobs with a company scope. Event-driven paths are unaffected.";
+        runtimeHealth = { status: "degraded", message, details: { jobKey, cause: (err as Error).message } };
+        ctx.logger.warn(message, { jobKey });
+      }
+    };
+
     // Daily digest
     {
       // Registered unconditionally; the per-company enableDailyDigest flag is
       // read at run time below, so toggling it needs no worker restart.
-      ctx.jobs.register("daily-digest", async () => {
+      ctx.jobs.register("daily-digest", runCompanyScopedJob("daily-digest", async () => {
         const companies = await ctx.companies.list({ limit: 100, offset: 0 });
         for (const company of companies) {
           const rt = await getRuntime(company.id);
@@ -1114,7 +1151,7 @@ const plugin = definePlugin({
         }
         ctx.logger.info("Daily digest posted to Slack");
         await ctx.metrics.write("slack.digest.sent", 1);
-      });
+      }));
 
       // Accumulate costs
       ctx.events.on("cost_event.created", async (event: PluginEvent) => {
@@ -1151,7 +1188,7 @@ const plugin = definePlugin({
     }
 
     // Escalation timeout job
-    ctx.jobs.register("check-escalation-timeouts", async () => {
+    ctx.jobs.register("check-escalation-timeouts", runCompanyScopedJob("check-escalation-timeouts", async () => {
       const companies = await ctx.companies.list({ limit: 100, offset: 0 });
       const now = Date.now();
 
@@ -1218,35 +1255,15 @@ const plugin = definePlugin({
           ctx.logger.info("Escalation timed out", { escalationId, defaultAction });
         }
       }
-    });
+    }));
 
-    // Phase 5: Check watches job
-    ctx.jobs.register("check-watches", async () => {
-      const companies = await ctx.companies.list({ limit: 100, offset: 0 });
-      for (const company of companies) {
-        const rt = await getRuntime(company.id);
-        if (!rt || !rt.token) continue;
-        const token = rt.token;
-        // Get recent events from state (populated by event listeners below)
-        const recentEventsRaw = await ctx.state.get({
-          scopeKind: "company",
-          scopeId: company.id,
-          stateKey: "recent-watch-events",
-        });
-        const recentEvents = Array.isArray(recentEventsRaw)
-          ? (recentEventsRaw as Array<{ eventType: string; payload: Record<string, unknown> }>)
-          : [];
-
-        if (recentEvents.length > 0) {
-          await checkWatches(ctx, token, company.id, recentEvents);
-          // Clear after processing
-          await ctx.state.set(
-            { scopeKind: "company", scopeId: company.id, stateKey: "recent-watch-events" },
-            [],
-          );
-        }
-      }
-    });
+    // Phase 5 watches run inline in the watchable-events handler below. The
+    // former "check-watches" job buffered events into company state and drained
+    // them every two minutes; a job cannot read company state on scoped hosts
+    // (see runCompanyScopedJob), so the buffer filled and the drain failed
+    // forever. Events carry the company scope the check needs, and a watch is
+    // a reaction to one event, so batching bought nothing but a two-minute
+    // delay and a dead path.
 
     // =========================================================================
     // Agent output listeners (native streaming + ACP events)
@@ -1366,7 +1383,10 @@ const plugin = definePlugin({
       }
     });
 
-    // Collect events for watch checking (Phase 5)
+    // Phase 5 watches, checked inline per event (see the note where the
+    // check-watches job used to be). The watch list itself is instance-scoped
+    // state, readable from any invocation; the agent invoke and the Slack post
+    // need the company scope this event carries.
     const watchableEvents: Array<"issue.created" | "issue.updated" | "agent.run.failed" | "agent.run.finished" | "agent.status_changed" | "cost_event.created" | "approval.created"> = [
       "issue.created", "issue.updated",
       "agent.run.failed", "agent.run.finished", "agent.status_changed",
@@ -1374,28 +1394,11 @@ const plugin = definePlugin({
     ];
     for (const eventType of watchableEvents) {
       ctx.events.on(eventType, async (event: PluginEvent) => {
-        const recentEventsRaw = await ctx.state.get({
-          scopeKind: "company",
-          scopeId: event.companyId,
-          stateKey: "recent-watch-events",
-        });
-        const recentEvents = Array.isArray(recentEventsRaw)
-          ? (recentEventsRaw as Array<{ eventType: string; payload: Record<string, unknown> }>)
-          : [];
-
-        // Keep last 100 events
-        recentEvents.push({
-          eventType: event.eventType,
-          payload: event.payload as Record<string, unknown>,
-        });
-        if (recentEvents.length > 100) {
-          recentEvents.splice(0, recentEvents.length - 100);
-        }
-
-        await ctx.state.set(
-          { scopeKind: "company", scopeId: event.companyId, stateKey: "recent-watch-events" },
-          recentEvents,
-        );
+        const rt = await getRuntime(event.companyId);
+        if (!rt || !rt.token) return;
+        await checkWatches(ctx, rt.token, event.companyId, [
+          { eventType: event.eventType, payload: event.payload as Record<string, unknown> },
+        ]);
       });
     }
 

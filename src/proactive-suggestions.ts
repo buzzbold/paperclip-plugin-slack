@@ -99,7 +99,7 @@ export const BUILTIN_WATCH_TEMPLATES: Array<{
   },
 ];
 
-// --- Check watches job (runs on schedule) ---
+// --- Check watches (runs inline, once per watchable event, under that event's company scope) ---
 
 export async function checkWatches(
   ctx: PluginContext,

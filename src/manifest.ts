@@ -200,12 +200,6 @@ const manifest: PaperclipPluginManifestV1 = {
       description: "Checks for unresolved escalations that have exceeded the configured timeout.",
       schedule: "*/1 * * * *",
     },
-    {
-      jobKey: "check-watches",
-      displayName: "Check Event Watches",
-      description: "Processes pending event watches and triggers agent invocations for matching events.",
-      schedule: "*/2 * * * *",
-    },
   ],
   webhooks: [
     {
